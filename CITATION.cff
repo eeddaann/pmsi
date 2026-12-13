@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+title: "pmsi: Periodic Multi-Scale Imputation for Time Series"
+message: "If you use this software, please cite the accompanying Scientific Reports paper."
+type: software
+authors:
+  - family-names: Shahmoon
+    given-names: Edan
+  - family-names: Ling
+    given-names: Yuewei
+  - family-names: Brandeau
+    given-names: Margaret L.
+  - family-names: Yamin
+    given-names: Dan
+repository-code: "https://github.com/eeddaann/pmsi"
+license: BSD-3-Clause
+preferred-citation:
+  type: article
+  title: "Missing data imputation for wearable time series"
+  authors:
+    - family-names: Ling
+      given-names: Yuewei
+    - family-names: Shahmoon
+      given-names: Edan
+    - family-names: Brandeau
+      given-names: Margaret L.
+    - family-names: Yamin
+      given-names: Dan
+  journal: "Scientific Reports"
+  year: 2026
+  doi: "10.1038/s41598-026-71659-z"
