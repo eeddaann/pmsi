@@ -10,5 +10,6 @@ __pycache__/
 .coverage
 htmlcov/
 benchmarks/results/
+.pypots_upstream/
 *.pypots
 *.h5

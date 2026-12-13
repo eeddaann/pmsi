@@ -6,7 +6,7 @@
 
 **`pmsi`** is a production-ready Python library implementing **Periodic Multi-Scale Imputation (PMSI)** from Ling, Shahmoon, Brandeau, & Yamin (*"Missing data imputation for wearable time series"*, *Scientific Reports*, 2026, DOI: [`10.1038/s41598-026-71659-z`](https://doi.org/10.1038/s41598-026-71659-z)), together with native **PyPOTS** (`BaseImputer`) integration.
 
-![PMSI Multi-Scale Periodic Kernel Imputation](assets/pmsi_hero.png)
+![PMSI Multi-Scale Periodic Kernel Imputation](https://raw.githubusercontent.com/eeddaann/pmsi/main/assets/pmsi_hero.png)
 
 ---
 
