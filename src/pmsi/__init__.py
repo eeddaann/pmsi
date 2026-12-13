@@ -1,7 +1,7 @@
 """Periodic Multi-Scale Imputation (PMSI) for partially-observed time series."""
 
 from .aic import SUPPORTED_LIKELIHOODS, compute_aic
-from .config import FeatureFitResult, MissingnessFitResult, PeriodCandidate, ScaleEvaluation
+from .config import CrossFeatureFitResult, FeatureFitResult, MissingnessFitResult, PeriodCandidate, ScaleEvaluation
 from .diagnostics import fit_report_dict, summarize_fit
 from .folding import can_fold_exact, fold_batch, unfold_batch
 from .imputer import PMSIImputer
@@ -13,6 +13,7 @@ __version__ = "0.1.0"
 
 __all__ = [
     "SUPPORTED_LIKELIHOODS",
+    "CrossFeatureFitResult",
     "FeatureFitResult",
     "MissingnessFitResult",
     "MissingnessModel",

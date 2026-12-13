@@ -8,7 +8,9 @@ Core Periodic Multi-Scale Imputation (PMSI) algorithmic engine for PyPOTS.
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -186,6 +188,44 @@ def _boundary_indices(indices: np.ndarray, length: int, boundary: str) -> np.nda
     return np.where(mod >= length, period - 1 - mod, mod)
 
 
+def _estimate_local_baseline(
+    X_2d: np.ndarray,
+    period: float,
+    fallback_fill_value: float = 0.0,
+) -> np.ndarray:
+    arr = np.asarray(X_2d, dtype=np.float64)
+    n_samples, n_steps = arr.shape
+    obs_mask = ~np.isnan(arr)
+
+    filled = arr.copy()
+    if np.isnan(filled).any():
+        x_grid = np.arange(n_steps, dtype=np.float64)
+        for i in range(n_samples):
+            nans = np.isnan(filled[i])
+            obs_i = ~nans
+            if np.any(nans) and np.any(obs_i):
+                filled[i, nans] = np.interp(x_grid[nans], x_grid[obs_i], filled[i, obs_i])
+
+    if np.isnan(filled).any():
+        safe_cohort = float(fallback_fill_value) if np.isfinite(fallback_fill_value) else 0.0
+        for i in range(n_samples):
+            nan_row = np.isnan(filled[i])
+            if np.any(nan_row):
+                fill_v = float(np.mean(arr[i, obs_mask[i]])) if np.any(obs_mask[i]) else safe_cohort
+                filled[i, nan_row] = fill_v
+
+    p_int = max(2, round(float(period)))
+    sigma_trend = max(1.5, 0.5 * float(p_int))
+    win = min(max(5, (2 * p_int) | 1), max(5, 2 * n_steps - 1))
+    if win % 2 == 0:
+        win = max(3, win - 1)
+
+    if n_steps > 1 and win > 1:
+        k1d = _make_1d_gaussian(win, sigma_trend)
+        return convolve1d(filled, k1d, axis=1, mode="reflect")
+    return filled
+
+
 def _convolve_batch(
     X_2d: np.ndarray,
     periods: Sequence[float],
@@ -197,12 +237,21 @@ def _convolve_batch(
     gap_fallback: str = "iterative",
     max_fallback_iters: int = 5,
     fallback_fill_value: float = 0.0,
+    detrend_period: float | None = None,
 ) -> np.ndarray:
     arr = np.asarray(X_2d, dtype=np.float64).copy()
     n_samples, orig_len = arr.shape
     k_sizes = _resolve_kernel_sizes(1 + len(periods), kernel_size)
     use_exact = _can_fold_exact(periods)
     obs_mask = ~np.isnan(arr)
+
+    baseline: np.ndarray | None = None
+    work_arr = arr
+    eff_fallback = fallback_fill_value
+    if detrend_period is not None and len(periods) >= 1:
+        baseline = _estimate_local_baseline(arr, detrend_period, fallback_fill_value=fallback_fill_value)
+        work_arr = np.where(obs_mask, arr - baseline, np.nan)
+        eff_fallback = 0.0
 
     def _single_pass(cur: np.ndarray, cur_stddevs: Sequence[float]) -> np.ndarray:
         if use_exact:
@@ -278,8 +327,8 @@ def _convolve_batch(
         with np.errstate(divide="ignore", invalid="ignore"):
             return np.where(den > _MASK_EPS, num / den, np.nan)
 
-    pred = _single_pass(arr, stddevs)
-    out = np.where(obs_mask, arr, pred) if preserve_observed else pred
+    pred = _single_pass(work_arr, stddevs)
+    out = np.where(obs_mask, work_arr, pred) if preserve_observed else pred
 
     if gap_fallback == "iterative" and np.isnan(out).any():
         cur_sig = np.asarray(stddevs, dtype=np.float64)
@@ -287,7 +336,7 @@ def _convolve_batch(
             if it >= 1:
                 cur_sig = np.minimum(cur_sig * 1.5, 20.0)
             pred_it = _single_pass(out, cur_sig)
-            out = np.where(obs_mask, arr, pred_it) if preserve_observed else pred_it
+            out = np.where(obs_mask, work_arr, pred_it) if preserve_observed else pred_it
             if not np.isnan(out).any():
                 break
         if np.isnan(out).any():
@@ -298,15 +347,20 @@ def _convolve_batch(
                 if np.any(nans) and np.any(obs_i):
                     out[i, nans] = np.interp(x_grid[nans], x_grid[obs_i], out[i, obs_i])
             if preserve_observed:
-                out = np.where(obs_mask, arr, out)
+                out = np.where(obs_mask, work_arr, out)
 
     if np.isnan(out).any():
-        safe_cohort = float(fallback_fill_value) if np.isfinite(fallback_fill_value) else 0.0
+        safe_cohort = float(eff_fallback) if np.isfinite(eff_fallback) else 0.0
         for i in range(n_samples):
             nan_row = np.isnan(out[i])
             if np.any(nan_row):
-                fill_v = float(np.mean(arr[i, obs_mask[i]])) if np.any(obs_mask[i]) else safe_cohort
+                fill_v = float(np.mean(work_arr[i, obs_mask[i]])) if np.any(obs_mask[i]) else safe_cohort
                 out[i, nan_row] = fill_v
+
+    if baseline is not None:
+        out = baseline + out
+        if preserve_observed:
+            out = np.where(obs_mask, arr, out)
 
     return out
 
@@ -504,6 +558,64 @@ def _calibrate_probs(probs: np.ndarray, target_mean: float) -> np.ndarray:
     return np.clip(1.0 / (1.0 + np.exp(-(logits + 0.5 * (lo + hi)))), 1e-6, 1.0 - 1e-6)
 
 
+_RIDGE_ALPHAS = (1.0, 10.0, 50.0, 200.0, 1000.0)
+
+
+def _build_companion_features(
+    X_masked_3d: np.ndarray,
+    X_temp_3d: np.ndarray,
+    X_smooth_3d: np.ndarray,
+    companion_indices: Sequence[int],
+    companion_means: Sequence[float],
+    companion_stds: Sequence[float],
+) -> np.ndarray:
+    n_samples, n_steps, _ = X_masked_3d.shape
+    Z = np.zeros((n_samples, n_steps, 2 * len(companion_indices)), dtype=np.float64)
+    for k, (c_idx, mu_c, sd_c) in enumerate(zip(companion_indices, companion_means, companion_stds, strict=True)):
+        inv_sd = 1.0 / max(float(sd_c), 1e-6)
+        raw_c = X_masked_3d[:, :, c_idx]
+        obs_c = ~np.isnan(raw_c)
+        filled_c = np.where(obs_c, raw_c, X_temp_3d[:, :, c_idx])
+        Z[:, :, 2 * k] = (filled_c - float(mu_c)) * inv_sd
+        Z[:, :, 2 * k + 1] = np.where(obs_c, (filled_c - X_smooth_3d[:, :, c_idx]) * inv_sd, 0.0)
+    return Z
+
+
+def _fit_ridge_closed_form(Z_tr: np.ndarray, y_tr: np.ndarray, alpha: float) -> tuple[np.ndarray, float, float]:
+    z_mean = np.mean(Z_tr, axis=0)
+    y_mean = float(np.mean(y_tr))
+    Zc = Z_tr - z_mean
+    yc = y_tr - y_mean
+    _, s, vt = np.linalg.svd(Zc, full_matrices=False)
+    s2 = s * s
+    denom = s2 + float(alpha)
+    eff_df = float(np.sum(s2 / denom))
+    w = vt.T @ ((vt @ (Zc.T @ yc)) / denom)
+    return w, y_mean - float(z_mean @ w), eff_df
+
+
+def _select_top_companions(X_3d: np.ndarray, target_idx: int, max_companions: int = 12) -> tuple[int, ...]:
+    n_features = X_3d.shape[2]
+    y_flat = X_3d[:, :, target_idx].ravel()
+    obs_y = ~np.isnan(y_flat)
+    scored: list[tuple[float, int]] = []
+    for c in range(n_features):
+        if c == target_idx:
+            continue
+        x_flat = X_3d[:, :, c].ravel()
+        joint = obs_y & (~np.isnan(x_flat))
+        if int(np.sum(joint)) < 10:
+            scored.append((0.0, c))
+            continue
+        yc = y_flat[joint] - float(np.mean(y_flat[joint]))
+        xc = x_flat[joint] - float(np.mean(x_flat[joint]))
+        denom = float(np.sqrt(np.sum(yc * yc) * np.sum(xc * xc)))
+        corr = abs(float(np.sum(yc * xc)) / denom) if denom > 1e-12 else 0.0
+        scored.append((corr, c))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return tuple(c for _, c in scored[:max_companions])
+
+
 class _PMSI(torch.nn.Module):
     """PyPOTS-compatible state container and PMSI algorithmic core."""
 
@@ -520,9 +632,12 @@ class _PMSI(torch.nn.Module):
         mask_strategy: str = "model",
         gap_fallback: str = "iterative",
         feature_mode: str = "independent",
+        detrend_mode: str = "auto",
+        cross_feature: str = "auto",
+        n_jobs: int = 1,
         sigma_bounds: tuple[float, float] = (0.1, 5.0),
-        max_evals: int = 60,
-        n_mask_replicates: int = 3,
+        max_evals: int = 40,
+        n_mask_replicates: int = 2,
         max_fit_samples: int = 256,
         min_prominence_ratio: float = 3.0,
         seed: int = 42,
@@ -540,6 +655,9 @@ class _PMSI(torch.nn.Module):
         self.mask_strategy = mask_strategy
         self.gap_fallback = gap_fallback
         self.feature_mode = feature_mode
+        self.detrend_mode = detrend_mode
+        self.cross_feature = cross_feature
+        self.n_jobs = int(n_jobs)
         self.sigma_bounds = (float(sigma_bounds[0]), float(sigma_bounds[1]))
         self.max_evals = int(max_evals)
         self.n_mask_replicates = max(1, int(n_mask_replicates))
@@ -586,10 +704,25 @@ class _PMSI(torch.nn.Module):
                 entry["cohort_mean"] = c_mean
                 self.feature_params_.append(entry)
         else:
-            for f_idx in range(n_features):
-                v_f = val_X_3d[:, :, f_idx] if val_X_3d is not None else None
-                vo_f = val_X_ori_3d[:, :, f_idx] if val_X_ori_3d is not None else None
-                self.feature_params_.append(self._fit_2d(X_3d[:, :, f_idx], v_f, vo_f, self.seed + 37 * f_idx))
+            workers = (os.cpu_count() or 1) if self.n_jobs < 0 else max(1, self.n_jobs)
+            workers = min(workers, n_features)
+            if workers > 1 and n_features > 1:
+
+                def _fit_idx(f_idx: int) -> dict[str, Any]:
+                    v_f = val_X_3d[:, :, f_idx] if val_X_3d is not None else None
+                    vo_f = val_X_ori_3d[:, :, f_idx] if val_X_ori_3d is not None else None
+                    return self._fit_2d(X_3d[:, :, f_idx], v_f, vo_f, self.seed + 37 * f_idx)
+
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    self.feature_params_ = list(pool.map(_fit_idx, range(n_features)))
+            else:
+                for f_idx in range(n_features):
+                    v_f = val_X_3d[:, :, f_idx] if val_X_3d is not None else None
+                    vo_f = val_X_ori_3d[:, :, f_idx] if val_X_ori_3d is not None else None
+                    self.feature_params_.append(self._fit_2d(X_3d[:, :, f_idx], v_f, vo_f, self.seed + 37 * f_idx))
+
+        if n_features > 1 and self.cross_feature != "none":
+            self._fit_cross_feature(X_3d, val_X_3d, val_X_ori_3d)
 
         self.is_fitted_ = True
 
@@ -653,12 +786,12 @@ class _PMSI(torch.nn.Module):
                 return _compute_aic(M_float, p_hat, eval_m, 1 + len(periods), "bernoulli")
 
             miss_periods, miss_stddevs = _two_layer_aic(
-                miss_obj, m_cands, self.sigma_bounds, min(40, self.max_evals), seed
+                miss_obj, m_cands, self.sigma_bounds, min(25, self.max_evals), seed
             )
             miss_fitted = True
 
         if np.sum(obs_mask) < 2 or n_steps < 2:
-            return {"periods": (), "stddevs": (1.0,), "cohort_mean": cohort_mean}
+            return {"periods": (), "stddevs": (1.0,), "cohort_mean": cohort_mean, "detrend_period": None}
 
         obs_cands = (
             _validate_periods(self.candidate_periods, n_steps)
@@ -684,7 +817,7 @@ class _PMSI(torch.nn.Module):
         if not eval_batches:
             eligible = np.where(np.sum(obs_mask, axis=1) >= 2)[0]
             if eligible.size == 0:
-                return {"periods": (), "stddevs": (1.0,), "cohort_mean": cohort_mean}
+                return {"periods": (), "stddevs": (1.0,), "cohort_mean": cohort_mean, "detrend_period": None}
             chosen = (
                 rng.choice(eligible, size=self.max_fit_samples, replace=False)
                 if eligible.size > self.max_fit_samples
@@ -742,31 +875,208 @@ class _PMSI(torch.nn.Module):
                     eval_batches.append((X_m, X_sub, syn))
 
         if not eval_batches:
-            return {"periods": (), "stddevs": (1.0,), "cohort_mean": cohort_mean}
+            return {"periods": (), "stddevs": (1.0,), "cohort_mean": cohort_mean, "detrend_period": None}
 
-        def obs_obj(periods: tuple[float, ...], stddevs: np.ndarray) -> float:
-            vals = []
-            for x_m, x_t, e_m in eval_batches:
-                pred = _convolve_batch(
-                    x_m,
-                    periods,
-                    stddevs,
-                    kernel_size=self.kernel_size,
-                    boundary=self.boundary,
-                    preserve_observed=True,
-                    gap_fallback=self.gap_fallback,
-                    max_fallback_iters=2,
-                    fallback_fill_value=cohort_mean,
+        def _make_obs_obj(detrend_p: float | None):
+            extra_p = 1 if detrend_p is not None else 0
+
+            def obs_obj(periods: tuple[float, ...], stddevs: np.ndarray) -> float:
+                eff_det = detrend_p if len(periods) >= 1 else None
+                vals = []
+                for x_m, x_t, e_m in eval_batches:
+                    pred = _convolve_batch(
+                        x_m,
+                        periods,
+                        stddevs,
+                        kernel_size=self.kernel_size,
+                        boundary=self.boundary,
+                        preserve_observed=True,
+                        gap_fallback=self.gap_fallback,
+                        max_fallback_iters=2,
+                        fallback_fill_value=cohort_mean,
+                        detrend_period=eff_det,
+                    )
+                    vals.append(
+                        _compute_aic(
+                            x_t,
+                            pred,
+                            e_m,
+                            1 + len(periods) + (extra_p if eff_det is not None else 0),
+                            self.likelihood,
+                        )
+                    )
+                return float(np.mean(vals))
+
+            return obs_obj
+
+        if self.detrend_mode == "residual" and obs_cands:
+            det_p = float(min(obs_cands))
+            best_p, best_s = _two_layer_aic(_make_obs_obj(det_p), obs_cands, self.sigma_bounds, self.max_evals, seed)
+            return {
+                "periods": tuple(float(p) for p in best_p),
+                "stddevs": tuple(float(s) for s in best_s),
+                "cohort_mean": cohort_mean,
+                "detrend_period": float(min(best_p)) if best_p else None,
+            }
+
+        raw_obj = _make_obs_obj(None)
+        best_p, best_s = _two_layer_aic(raw_obj, obs_cands, self.sigma_bounds, self.max_evals, seed)
+        best_aic = raw_obj(best_p, np.asarray(best_s, dtype=np.float64))
+        chosen_detrend: float | None = None
+
+        if self.detrend_mode == "auto" and obs_cands:
+            det_cfgs: list[tuple[float, ...]] = []
+            if best_p:
+                det_cfgs.append(best_p)
+            for p in obs_cands[:2]:
+                if (p,) not in det_cfgs:
+                    det_cfgs.append((p,))
+            for idx_d, p_cfg in enumerate(det_cfgs):
+                det_p = float(min(p_cfg))
+                det_obj = _make_obs_obj(det_p)
+                det_s, det_aic = _optimize_stddevs(
+                    lambda s, p=p_cfg, fn=det_obj: fn(p, s),
+                    1 + len(p_cfg),
+                    self.sigma_bounds,
+                    self.max_evals,
+                    seed + 503 * (idx_d + 1),
                 )
-                vals.append(_compute_aic(x_t, pred, e_m, 1 + len(periods), self.likelihood))
-            return float(np.mean(vals))
+                if det_aic < best_aic - 1e-6:
+                    best_aic = det_aic
+                    best_p = p_cfg
+                    best_s = det_s
+                    chosen_detrend = det_p
 
-        best_p, best_s = _two_layer_aic(obs_obj, obs_cands, self.sigma_bounds, self.max_evals, seed)
         return {
             "periods": tuple(float(p) for p in best_p),
             "stddevs": tuple(float(s) for s in best_s),
             "cohort_mean": cohort_mean,
+            "detrend_period": chosen_detrend,
         }
+
+    def _fit_cross_feature(
+        self,
+        X_3d: np.ndarray,
+        val_X_3d: np.ndarray | None,
+        val_X_ori_3d: np.ndarray | None,
+    ) -> None:
+        n_samples, n_steps, n_features = X_3d.shape
+        rng = np.random.default_rng(self.seed + 919)
+
+        if val_X_3d is not None and val_X_ori_3d is not None:
+            X_true, X_masked = val_X_ori_3d, val_X_3d
+            eval_mask_3d = np.isnan(val_X_3d) & (~np.isnan(val_X_ori_3d))
+            if X_true.shape[0] > self.max_fit_samples:
+                pick = rng.choice(X_true.shape[0], size=self.max_fit_samples, replace=False)
+                X_true, X_masked, eval_mask_3d = X_true[pick], X_masked[pick], eval_mask_3d[pick]
+        else:
+            X_true = (
+                X_3d[rng.choice(n_samples, size=self.max_fit_samples, replace=False)]
+                if n_samples > self.max_fit_samples
+                else X_3d
+            )
+            obs_3d = ~np.isnan(X_true)
+            syn = rng.random(X_true.shape) < 0.08
+            if n_steps >= 6:
+                blk = min(max(2, n_steps // 14), 12)
+                for i in range(X_true.shape[0]):
+                    for f in range(n_features):
+                        if rng.random() < 0.6:
+                            st = int(rng.integers(0, max(1, n_steps - blk + 1)))
+                            syn[i, st : st + blk, f] = True
+            eval_mask_3d = syn & obs_3d
+            for i in range(X_true.shape[0]):
+                for f in range(n_features):
+                    o_idx = np.where(obs_3d[i, :, f])[0]
+                    if o_idx.size < 2:
+                        eval_mask_3d[i, :, f] = False
+                    elif np.all(eval_mask_3d[i, o_idx, f]):
+                        eval_mask_3d[i, o_idx[rng.integers(0, o_idx.size)], f] = False
+            X_masked = X_true.copy()
+            X_masked[eval_mask_3d] = np.nan
+
+        n_sub = X_true.shape[0]
+        X_temp = np.empty_like(X_true, dtype=np.float64)
+        X_smooth = np.empty_like(X_true, dtype=np.float64)
+        c_means_all, c_stds_all = [], []
+        for f_idx, params in enumerate(self.feature_params_):
+            vals_f = X_3d[:, :, f_idx][~np.isnan(X_3d[:, :, f_idx])]
+            c_means_all.append(float(np.mean(vals_f)) if vals_f.size > 0 else 0.0)
+            c_stds_all.append(max(float(np.std(vals_f)), 1e-6) if vals_f.size > 0 else 1.0)
+            X_temp[:, :, f_idx] = _convolve_batch(
+                X_masked[:, :, f_idx],
+                params["periods"],
+                params["stddevs"],
+                kernel_size=self.kernel_size,
+                boundary=self.boundary,
+                preserve_observed=True,
+                gap_fallback=self.gap_fallback,
+                max_fallback_iters=2,
+                fallback_fill_value=params["cohort_mean"],
+                detrend_period=params.get("detrend_period"),
+            )
+            X_smooth[:, :, f_idx] = _convolve_batch(
+                X_masked[:, :, f_idx],
+                params["periods"],
+                params["stddevs"],
+                kernel_size=self.kernel_size,
+                boundary=self.boundary,
+                preserve_observed=False,
+                gap_fallback=self.gap_fallback,
+                max_fallback_iters=2,
+                fallback_fill_value=params["cohort_mean"],
+                detrend_period=params.get("detrend_period"),
+            )
+
+        fold_a = np.zeros((n_sub, n_steps), dtype=bool)
+        if n_sub >= 2:
+            fold_a[0::2, :] = True
+        else:
+            fold_a[:, : n_steps // 2] = True
+        fold_b = ~fold_a
+
+        for f_idx, params in enumerate(self.feature_params_):
+            ev_mask = eval_mask_3d[:, :, f_idx] & (~np.isnan(X_true[:, :, f_idx]))
+            if int(np.sum(ev_mask)) < 20 or not np.any(ev_mask & fold_a) or not np.any(ev_mask & fold_b):
+                continue
+            companions = _select_top_companions(X_3d, f_idx, max_companions=12)
+            if not companions:
+                continue
+            c_means = tuple(c_means_all[c] for c in companions)
+            c_stds = tuple(c_stds_all[c] for c in companions)
+            Z = _build_companion_features(X_masked, X_temp, X_smooth, companions, c_means, c_stds)
+            y_true_2d, pred_temp_2d = X_true[:, :, f_idx], X_temp[:, :, f_idx]
+            resid_2d = y_true_2d - pred_temp_2d
+            k_temp = 1 + len(params["periods"]) + (1 if params.get("detrend_period") is not None else 0)
+            temp_aic = _compute_aic(y_true_2d, pred_temp_2d, ev_mask, k_temp, self.likelihood)
+            temp_mse = float(np.mean(resid_2d[ev_mask] ** 2))
+            mask_a, mask_b = ev_mask & fold_a, ev_mask & fold_b
+            Z_a, y_a, Z_b, y_b = Z[mask_a], resid_2d[mask_a], Z[mask_b], resid_2d[mask_b]
+
+            best_alpha, best_mv_aic, best_mv_mse = _RIDGE_ALPHAS[-1], float("inf"), float("inf")
+            for alpha in _RIDGE_ALPHAS:
+                w_ab, b_ab, df_ab = _fit_ridge_closed_form(Z_a, y_a, alpha)
+                w_ba, b_ba, df_ba = _fit_ridge_closed_form(Z_b, y_b, alpha)
+                pred_oof = pred_temp_2d.copy()
+                pred_oof[mask_b] += Z_b @ w_ab + b_ab
+                pred_oof[mask_a] += Z_a @ w_ba + b_ba
+                mv_aic = _compute_aic(
+                    y_true_2d, pred_oof, ev_mask, k_temp + max(1, round(0.5 * (df_ab + df_ba))), self.likelihood
+                )
+                mv_mse = float(np.mean((y_true_2d[ev_mask] - pred_oof[ev_mask]) ** 2))
+                if mv_aic < best_mv_aic:
+                    best_alpha, best_mv_aic, best_mv_mse = float(alpha), mv_aic, mv_mse
+
+            if self.cross_feature == "ridge" or (best_mv_aic < temp_aic - 1e-6 and best_mv_mse < 0.99 * temp_mse):
+                w_full, b_full, _ = _fit_ridge_closed_form(Z[ev_mask], resid_2d[ev_mask], best_alpha)
+                params["cross_feature"] = {
+                    "enabled": True,
+                    "companion_indices": companions,
+                    "companion_means": c_means,
+                    "companion_stds": c_stds,
+                    "weights": tuple(float(v) for v in w_full),
+                    "intercept": float(b_full),
+                }
 
     def forward(self, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         """Run PMSI imputation on a 3D float64 array ``inputs['X']``."""
@@ -792,5 +1102,43 @@ class _PMSI(torch.nn.Module):
                 preserve_observed=True,
                 gap_fallback=self.gap_fallback,
                 fallback_fill_value=params["cohort_mean"],
+                detrend_period=params.get("detrend_period"),
             )
+
+        enabled = [idx for idx, p in enumerate(self.feature_params_) if p.get("cross_feature", {}).get("enabled")]
+        if enabled and self.n_features_ > 1 and self.cross_feature != "none":
+            needed = sorted(
+                {c for idx in enabled for c in self.feature_params_[idx]["cross_feature"]["companion_indices"]}
+            )
+            X_smooth = out.copy()
+            for c_idx in needed:
+                pc = self.feature_params_[c_idx]
+                X_smooth[:, :, c_idx] = _convolve_batch(
+                    X_3d[:, :, c_idx],
+                    pc["periods"],
+                    pc["stddevs"],
+                    kernel_size=self.kernel_size,
+                    boundary=self.boundary,
+                    preserve_observed=False,
+                    gap_fallback=self.gap_fallback,
+                    fallback_fill_value=pc["cohort_mean"],
+                    detrend_period=pc.get("detrend_period"),
+                )
+            temp_snapshot = out.copy()
+            for f_idx in enabled:
+                cf = self.feature_params_[f_idx]["cross_feature"]
+                miss_f = np.isnan(X_3d[:, :, f_idx])
+                if not np.any(miss_f):
+                    continue
+                Z = _build_companion_features(
+                    X_3d,
+                    temp_snapshot,
+                    X_smooth,
+                    cf["companion_indices"],
+                    cf["companion_means"],
+                    cf["companion_stds"],
+                )
+                delta = Z[miss_f] @ np.asarray(cf["weights"], dtype=np.float64) + float(cf["intercept"])
+                out[:, :, f_idx][miss_f] = temp_snapshot[:, :, f_idx][miss_f] + np.where(np.isfinite(delta), delta, 0.0)
+
         return {"imputed_data": out}

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal
@@ -11,10 +13,11 @@ from typing import Any, Literal
 import numpy as np
 
 from .aic import SUPPORTED_LIKELIHOODS, compute_aic
-from .config import FeatureFitResult, MissingnessFitResult, PeriodCandidate, ScaleEvaluation
+from .config import CrossFeatureFitResult, FeatureFitResult, MissingnessFitResult, PeriodCandidate, ScaleEvaluation
 from .kernel import masked_gaussian_convolve_batch, resolve_kernel_sizes
 from .missingness import MissingnessModel
-from .optimizer import two_layer_aic_select
+from .multivariate import apply_cross_feature_couplers, fit_cross_feature_couplers
+from .optimizer import optimize_stddevs, two_layer_aic_select
 from .periodicity import discover_periodicities, validate_candidate_periods
 
 
@@ -67,7 +70,6 @@ def _to_numpy_3d(X: Any) -> tuple[np.ndarray, dict[str, Any]]:
     if arr.ndim not in (1, 2, 3):
         raise ValueError(f"Input X must be 1D, 2D, or 3D, got shape {arr.shape}.")
 
-    # Reject +/-inf in observed entries
     if np.any(np.isinf(arr)):
         raise ValueError("Input X contains +/-inf values, which are not supported.")
 
@@ -110,11 +112,8 @@ class PMSIImputer:
     """Periodic Multi-Scale Imputation (PMSI) for univariate and multivariate time series.
 
     Implements the four-stage framework from Ling, Shahmoon, Brandeau, & Yamin
-    (*Scientific Reports*, 2026):
-      1. Spectral periodicity discovery on missingness masks and observations.
-      2. Multi-dimensional periodic tensor folding (or strided lattice for non-nested cycles).
-      3. Missingness-mechanism modeling via Bernoulli AIC and synthetic mask generation.
-      4. Two-layer AIC minimization across kernel bandwidths and periodic dimensionalities.
+    (*Scientific Reports*, 2026) with production extensions for period-scale residual
+    detrending, AIC-gated multivariate cross-feature coupling, and parallel feature fitting.
 
     Parameters
     ----------
@@ -128,34 +127,37 @@ class PMSIImputer:
     mask_candidate_periods :
         Optional user-supplied candidate periodicities for the missingness mechanism.
     kernel_size :
-        Odd kernel size (scalar or per-dimension sequence). Automatically clamped when an
-        axis is shorter than the kernel window.
+        Odd kernel size (scalar or per-dimension sequence).
     boundary :
         Boundary handling mode: ``"reflect"`` (paper default) or ``"nearest"``.
     likelihood :
         AIC likelihood assumption: ``"gaussian"`` (paper default), ``"bernoulli"``,
         ``"laplace"``, ``"poisson"``, or ``"negative_binomial"``.
     mask_strategy :
-        How synthetic masks are generated for Stage 4 tuning: ``"model"`` (fitted periodic
-        missingness mechanism), ``"empirical"`` (resampled observed masks), or ``"hybrid"``.
+        How synthetic masks are generated for Stage 4 tuning: ``"model"``, ``"empirical"``,
+        or ``"hybrid"``.
     gap_fallback :
-        Fallback when gaps exceed the kernel support: ``"iterative"`` (progressive dilation
-        and linear interpolation, recommended for production) or ``"mean"`` (strict paper
-        cohort/series mean fallback).
+        Fallback when gaps exceed the kernel support: ``"iterative"`` or ``"mean"``.
     feature_mode :
-        How multivariate inputs ``(N, T, F)`` are modeled: ``"independent"`` fits separate
-        periodicities and bandwidths per feature; ``"shared"`` pools across features.
+        How multivariate inputs ``(N, T, F)`` are modeled: ``"independent"`` or ``"shared"``.
+    detrend_mode :
+        Local period-scale residual detrending: ``"auto"`` (AIC-selected per feature),
+        ``"residual"`` (always detrend when a periodicity is chosen), or ``"none"``.
+    cross_feature :
+        Multivariate cross-feature coupling for ``F > 1``: ``"auto"`` (AIC-gated Ridge
+        residual coupling), ``"ridge"`` (always apply), or ``"none"``.
+    n_jobs :
+        Number of worker threads for fitting independent features (``-1`` uses all CPU cores).
     sigma_bounds :
         ``(min_sigma, max_sigma)`` bounds for kernel Gaussian standard deviations.
     optimizer :
-        Inner bandwidth optimizer: ``"scipy"`` (deterministic multi-start Powell) or
-        ``"optuna"`` (TPE).
+        Inner bandwidth optimizer: ``"scipy"`` or ``"optuna"``.
     max_evals :
         Maximum objective evaluations per candidate dimensionality.
     n_mask_replicates :
         Number of synthetic mask replicates averaged during Stage 4 optimization.
     max_fit_samples :
-        Maximum number of series subsampled per feature during optimization for speed.
+        Maximum number of series subsampled per feature during optimization.
     min_prominence_ratio :
         Spectral SNR threshold for automatic periodicity discovery.
     seed :
@@ -174,10 +176,13 @@ class PMSIImputer:
         mask_strategy: Literal["model", "empirical", "hybrid"] = "model",
         gap_fallback: Literal["iterative", "mean"] = "iterative",
         feature_mode: Literal["independent", "shared"] = "independent",
+        detrend_mode: Literal["auto", "none", "residual"] = "auto",
+        cross_feature: Literal["auto", "none", "ridge"] = "auto",
+        n_jobs: int = 1,
         sigma_bounds: tuple[float, float] = (0.1, 5.0),
         optimizer: Literal["scipy", "optuna"] = "scipy",
-        max_evals: int = 60,
-        n_mask_replicates: int = 3,
+        max_evals: int = 40,
+        n_mask_replicates: int = 2,
         max_fit_samples: int = 256,
         min_prominence_ratio: float = 3.0,
         seed: int = 42,
@@ -194,6 +199,10 @@ class PMSIImputer:
             raise ValueError(f"Unsupported gap_fallback '{gap_fallback}'. Expected 'iterative' or 'mean'.")
         if feature_mode not in ("independent", "shared"):
             raise ValueError(f"Unsupported feature_mode '{feature_mode}'. Expected 'independent' or 'shared'.")
+        if detrend_mode not in ("auto", "none", "residual"):
+            raise ValueError(f"Unsupported detrend_mode '{detrend_mode}'. Expected 'auto', 'none', or 'residual'.")
+        if cross_feature not in ("auto", "none", "ridge"):
+            raise ValueError(f"Unsupported cross_feature '{cross_feature}'. Expected 'auto', 'none', or 'ridge'.")
 
         self.max_periods = int(max_periods)
         self.max_mask_periods = int(max_mask_periods)
@@ -207,6 +216,9 @@ class PMSIImputer:
         self.mask_strategy = mask_strategy
         self.gap_fallback = gap_fallback
         self.feature_mode = feature_mode
+        self.detrend_mode = detrend_mode
+        self.cross_feature = cross_feature
+        self.n_jobs = int(n_jobs)
         self.sigma_bounds = (float(sigma_bounds[0]), float(sigma_bounds[1]))
         self.optimizer = optimizer
         self.max_evals = int(max_evals)
@@ -234,6 +246,9 @@ class PMSIImputer:
             "mask_strategy": self.mask_strategy,
             "gap_fallback": self.gap_fallback,
             "feature_mode": self.feature_mode,
+            "detrend_mode": self.detrend_mode,
+            "cross_feature": self.cross_feature,
+            "n_jobs": self.n_jobs,
             "sigma_bounds": self.sigma_bounds,
             "optimizer": self.optimizer,
             "max_evals": self.max_evals,
@@ -259,19 +274,7 @@ class PMSIImputer:
         val_X: Any | None = None,
         val_X_ori: Any | None = None,
     ) -> PMSIImputer:
-        """Fit periodicity structures, missingness mechanism, and kernel bandwidths on ``X``.
-
-        Parameters
-        ----------
-        X :
-            1D ``(T,)``, 2D ``(N, T)``, or 3D ``(N, T, F)`` array or pandas Series/DataFrame.
-        val_X :
-            Optional held-out validation input with artificial missing values.
-        val_X_ori :
-            Optional complete ground truth corresponding to ``val_X``. When both ``val_X``
-            and ``val_X_ori`` are provided, true held-out validation errors are included in
-            the two-layer AIC optimization.
-        """
+        """Fit periodicity structures, missingness mechanism, kernel bandwidths, and couplings on ``X``."""
         X_3d, _ = _to_numpy_3d(X)
         n_samples, n_steps, n_features = X_3d.shape
         self.n_features_ = n_features
@@ -288,13 +291,9 @@ class PMSIImputer:
         self.feature_results_ = []
 
         if self.feature_mode == "shared" and n_features > 1:
-            # Pool all features as independent (N * F, T) series
             pooled = X_3d.transpose(0, 2, 1).reshape(n_samples * n_features, n_steps)
-            v_pool = None
-            vo_pool = None
-            if val_3d is not None and val_ori_3d is not None:
-                v_pool = val_3d.transpose(0, 2, 1).reshape(-1, n_steps)
-                vo_pool = val_ori_3d.transpose(0, 2, 1).reshape(-1, n_steps)
+            v_pool = val_3d.transpose(0, 2, 1).reshape(-1, n_steps) if val_3d is not None else None
+            vo_pool = val_ori_3d.transpose(0, 2, 1).reshape(-1, n_steps) if val_ori_3d is not None else None
             shared_res = self._fit_2d(pooled, feature_index=0, val_2d=v_pool, val_ori_2d=vo_pool, seed=self.seed)
             for f_idx in range(n_features):
                 obs_f = X_3d[:, :, f_idx]
@@ -310,20 +309,57 @@ class PMSIImputer:
                         aic_table=list(shared_res.aic_table),
                         missingness=shared_res.missingness,
                         cohort_mean=f_mean,
+                        detrend_period=shared_res.detrend_period,
                     )
                 )
         else:
-            for f_idx in range(n_features):
-                v_f = val_3d[:, :, f_idx] if val_3d is not None else None
-                vo_f = val_ori_3d[:, :, f_idx] if val_ori_3d is not None else None
-                res_f = self._fit_2d(
-                    X_3d[:, :, f_idx],
-                    feature_index=f_idx,
-                    val_2d=v_f,
-                    val_ori_2d=vo_f,
-                    seed=self.seed + 37 * f_idx,
-                )
-                self.feature_results_.append(res_f)
+            workers = (os.cpu_count() or 1) if self.n_jobs < 0 else max(1, self.n_jobs)
+            workers = min(workers, n_features)
+            if workers > 1 and n_features > 1:
+
+                def _fit_idx(f_idx: int) -> FeatureFitResult:
+                    v_f = val_3d[:, :, f_idx] if val_3d is not None else None
+                    vo_f = val_ori_3d[:, :, f_idx] if val_ori_3d is not None else None
+                    return self._fit_2d(
+                        X_3d[:, :, f_idx],
+                        feature_index=f_idx,
+                        val_2d=v_f,
+                        val_ori_2d=vo_f,
+                        seed=self.seed + 37 * f_idx,
+                    )
+
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    self.feature_results_ = list(pool.map(_fit_idx, range(n_features)))
+            else:
+                for f_idx in range(n_features):
+                    v_f = val_3d[:, :, f_idx] if val_3d is not None else None
+                    vo_f = val_ori_3d[:, :, f_idx] if val_ori_3d is not None else None
+                    res_f = self._fit_2d(
+                        X_3d[:, :, f_idx],
+                        feature_index=f_idx,
+                        val_2d=v_f,
+                        val_ori_2d=vo_f,
+                        seed=self.seed + 37 * f_idx,
+                    )
+                    self.feature_results_.append(res_f)
+
+        # Multivariate cross-feature coupling stage (when F > 1 and enabled)
+        if n_features > 1 and self.cross_feature != "none":
+            couplers = fit_cross_feature_couplers(
+                X_3d,
+                self.feature_results_,
+                kernel_size=self.kernel_size,
+                boundary=self.boundary,
+                likelihood=self.likelihood,
+                gap_fallback=self.gap_fallback,
+                cross_feature=self.cross_feature,
+                max_fit_samples=self.max_fit_samples,
+                seed=self.seed,
+                val_3d=val_3d,
+                val_ori_3d=val_ori_3d,
+            )
+            for res_f, cf in zip(self.feature_results_, couplers, strict=True):
+                res_f.cross_feature = cf
 
         self.is_fitted_ = True
         return self
@@ -337,7 +373,7 @@ class PMSIImputer:
         val_ori_2d: np.ndarray | None,
         seed: int,
     ) -> FeatureFitResult:
-        """Run Stages 1-4 on a single 2D slice ``(N, T)``."""
+        """Run Stages 1-4 (with optional residual detrending) on a single 2D slice ``(N, T)``."""
         _n_samples, n_steps = X_2d.shape
         obs_mask = ~np.isnan(X_2d)
         cohort_mean = float(np.mean(X_2d[obs_mask])) if np.any(obs_mask) else 0.0
@@ -352,13 +388,12 @@ class PMSIImputer:
             boundary=self.boundary,
             sigma_bounds=self.sigma_bounds,
             optimizer=self.optimizer,
-            max_evals=min(40, self.max_evals),
+            max_evals=min(25, self.max_evals),
             max_fit_samples=self.max_fit_samples,
             min_prominence_ratio=self.min_prominence_ratio,
             seed=seed,
         )
 
-        # If all entries in X_2d are missing or sequence is degenerate, return 1D fallback
         if np.sum(obs_mask) < 2 or n_steps < 2:
             k_sizes = resolve_kernel_sizes(1, self.kernel_size, axis_lengths=(n_steps,))
             return FeatureFitResult(
@@ -387,7 +422,6 @@ class PMSIImputer:
             )
             valid_p = [c.period for c in cand_objs]
 
-        # Build evaluation pairs for Stage 4 two-layer AIC optimization
         eval_batches: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
         if val_2d is not None and val_ori_2d is not None:
             val_ind = np.isnan(val_2d) & (~np.isnan(val_ori_2d))
@@ -401,7 +435,6 @@ class PMSIImputer:
 
         if not eval_batches:
             rng = np.random.default_rng(seed)
-            # Prefer series that have at least 2 observed points for hold-out evaluation
             eligible_rows = np.where(np.sum(obs_mask, axis=1) >= 2)[0]
             if eligible_rows.size == 0:
                 k_sizes = resolve_kernel_sizes(1, self.kernel_size, axis_lengths=(n_steps,))
@@ -416,10 +449,11 @@ class PMSIImputer:
                     cohort_mean=cohort_mean,
                 )
 
-            if eligible_rows.size > self.max_fit_samples:
-                chosen_rows = rng.choice(eligible_rows, size=self.max_fit_samples, replace=False)
-            else:
-                chosen_rows = eligible_rows
+            chosen_rows = (
+                rng.choice(eligible_rows, size=self.max_fit_samples, replace=False)
+                if eligible_rows.size > self.max_fit_samples
+                else eligible_rows
+            )
             X_sub = X_2d[chosen_rows]
             syn_masks = miss_model.sample_masks(
                 X_sub,
@@ -447,34 +481,65 @@ class PMSIImputer:
                 cohort_mean=cohort_mean,
             )
 
-        # Stage 4: Two-layer AIC optimization (Paper Eq. 4-6)
-        def eval_fn(periods: tuple[float, ...], stddevs: np.ndarray) -> float:
-            aic_vals: list[float] = []
-            for x_masked, x_true, eval_mask in eval_batches:
-                pred = masked_gaussian_convolve_batch(
-                    x_masked,
-                    periods=periods,
-                    stddevs=stddevs,
-                    kernel_size=self.kernel_size,
-                    boundary=self.boundary,
-                    preserve_observed=True,
-                    gap_fallback=self.gap_fallback,
-                    max_fallback_iters=2,
-                    fallback_fill_value=cohort_mean,
-                )
-                aic_vals.append(
-                    compute_aic(
-                        x_true,
-                        pred,
-                        eval_mask,
-                        n_params=1 + len(periods),
-                        likelihood=self.likelihood,
-                    )
-                )
-            return float(np.mean(aic_vals))
+        def _make_eval_fn(detrend_p: float | None):
+            extra_params = 1 if detrend_p is not None else 0
 
+            def eval_fn(periods: tuple[float, ...], stddevs: np.ndarray) -> float:
+                aic_vals: list[float] = []
+                eff_detrend = detrend_p if len(periods) >= 1 else None
+                for x_masked, x_true, eval_mask in eval_batches:
+                    pred = masked_gaussian_convolve_batch(
+                        x_masked,
+                        periods=periods,
+                        stddevs=stddevs,
+                        kernel_size=self.kernel_size,
+                        boundary=self.boundary,
+                        preserve_observed=True,
+                        gap_fallback=self.gap_fallback,
+                        max_fallback_iters=2,
+                        fallback_fill_value=cohort_mean,
+                        detrend_period=eff_detrend,
+                    )
+                    aic_vals.append(
+                        compute_aic(
+                            x_true,
+                            pred,
+                            eval_mask,
+                            n_params=1 + len(periods) + (extra_params if eff_detrend is not None else 0),
+                            likelihood=self.likelihood,
+                        )
+                    )
+                return float(np.mean(aic_vals))
+
+            return eval_fn
+
+        if self.detrend_mode == "residual" and valid_p:
+            det_p = float(min(valid_p))
+            best_periods, best_stddevs, aic_table = two_layer_aic_select(
+                _make_eval_fn(det_p),
+                valid_p,
+                kernel_sizes_fn=lambda n_dims: resolve_kernel_sizes(n_dims, self.kernel_size),
+                sigma_bounds=self.sigma_bounds,
+                optimizer=self.optimizer,
+                max_evals=self.max_evals,
+                seed=seed,
+            )
+            chosen_detrend: float | None = float(min(best_periods)) if best_periods else None
+            return FeatureFitResult(
+                feature_index=feature_index,
+                candidate_periods=cand_objs,
+                selected_periods=best_periods,
+                kernel_sizes=resolve_kernel_sizes(1 + len(best_periods), self.kernel_size),
+                stddevs=best_stddevs,
+                aic_table=aic_table,
+                missingness=miss_res,
+                cohort_mean=cohort_mean,
+                detrend_period=chosen_detrend,
+            )
+
+        # Standard raw two-layer AIC search
         best_periods, best_stddevs, aic_table = two_layer_aic_select(
-            eval_fn,
+            _make_eval_fn(None),
             valid_p,
             kernel_sizes_fn=lambda n_dims: resolve_kernel_sizes(n_dims, self.kernel_size),
             sigma_bounds=self.sigma_bounds,
@@ -482,6 +547,43 @@ class PMSIImputer:
             max_evals=self.max_evals,
             seed=seed,
         )
+        best_aic = min(ev.aic for ev in aic_table)
+        chosen_detrend = None
+
+        # Auto residual detrending comparison on candidate periodic configurations
+        if self.detrend_mode == "auto" and valid_p:
+            det_candidates: list[tuple[float, ...]] = []
+            if best_periods:
+                det_candidates.append(best_periods)
+            for p in valid_p[:2]:
+                if (p,) not in det_candidates:
+                    det_candidates.append((p,))
+
+            for idx_d, p_cfg in enumerate(det_candidates):
+                det_p = float(min(p_cfg))
+                eval_det = _make_eval_fn(det_p)
+                det_stds, det_aic, det_evals = optimize_stddevs(
+                    lambda s, p=p_cfg, fn=eval_det: fn(p, s),
+                    n_dims=1 + len(p_cfg),
+                    sigma_bounds=self.sigma_bounds,
+                    optimizer=self.optimizer,
+                    max_evals=self.max_evals,
+                    seed=seed + 503 * (idx_d + 1),
+                )
+                det_entry = ScaleEvaluation(
+                    periods=p_cfg,
+                    kernel_sizes=resolve_kernel_sizes(1 + len(p_cfg), self.kernel_size),
+                    stddevs=det_stds,
+                    aic=det_aic,
+                    n_evals=det_evals,
+                    detrend_period=det_p,
+                )
+                aic_table.append(det_entry)
+                if det_aic < best_aic - 1e-6:
+                    best_aic = det_aic
+                    best_periods = p_cfg
+                    best_stddevs = det_stds
+                    chosen_detrend = det_p
 
         return FeatureFitResult(
             feature_index=feature_index,
@@ -492,6 +594,7 @@ class PMSIImputer:
             aic_table=aic_table,
             missingness=miss_res,
             cohort_mean=cohort_mean,
+            detrend_period=chosen_detrend,
         )
 
     def transform(self, X: Any) -> Any:
@@ -520,6 +623,17 @@ class PMSIImputer:
                 preserve_observed=True,
                 gap_fallback=self.gap_fallback,
                 fallback_fill_value=res.cohort_mean,
+                detrend_period=res.detrend_period,
+            )
+
+        if self.n_features_ > 1 and self.cross_feature != "none":
+            out_3d = apply_cross_feature_couplers(
+                X_3d,
+                out_3d,
+                self.feature_results_,
+                kernel_size=self.kernel_size,
+                boundary=self.boundary,
+                gap_fallback=self.gap_fallback,
             )
 
         return _restore_output(out_3d, meta)
@@ -581,11 +695,24 @@ class PMSIImputer:
                         stddevs=tuple(e["stddevs"]),
                         aic=float(e["aic"]),
                         n_evals=int(e["n_evals"]),
+                        detrend_period=e.get("detrend_period"),
                     )
                     for e in raw_m["aic_table"]
                 ],
                 empirical_missing_rate=float(raw_m["empirical_missing_rate"]),
                 fitted=bool(raw_m["fitted"]),
+            )
+            raw_cf = raw_f.get("cross_feature") or {}
+            cf_res = CrossFeatureFitResult(
+                enabled=bool(raw_cf.get("enabled", False)),
+                companion_indices=tuple(int(i) for i in raw_cf.get("companion_indices", ())),
+                companion_means=tuple(float(v) for v in raw_cf.get("companion_means", ())),
+                companion_stds=tuple(float(v) for v in raw_cf.get("companion_stds", ())),
+                weights=tuple(float(v) for v in raw_cf.get("weights", ())),
+                intercept=float(raw_cf.get("intercept", 0.0)),
+                alpha=float(raw_cf.get("alpha", 0.0)),
+                temporal_aic=float(raw_cf.get("temporal_aic", 0.0)),
+                coupled_aic=float(raw_cf.get("coupled_aic", 0.0)),
             )
             restored_features.append(
                 FeatureFitResult(
@@ -601,11 +728,14 @@ class PMSIImputer:
                             stddevs=tuple(e["stddevs"]),
                             aic=float(e["aic"]),
                             n_evals=int(e["n_evals"]),
+                            detrend_period=e.get("detrend_period"),
                         )
                         for e in raw_f["aic_table"]
                     ],
                     missingness=miss_res,
                     cohort_mean=float(raw_f["cohort_mean"]),
+                    detrend_period=raw_f.get("detrend_period"),
+                    cross_feature=cf_res,
                 )
             )
         instance.feature_results_ = restored_features

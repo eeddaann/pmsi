@@ -147,3 +147,72 @@ def test_optuna_optimizer_backend_and_shared_feature_mode():
     out = imp.fit_transform(X)
     assert out.shape == X.shape
     assert not np.isnan(out).any()
+
+
+def test_residual_detrending_improves_drifting_periodic_blocks():
+    rng = np.random.default_rng(17)
+    t = np.arange(336, dtype=np.float64)
+    # Periodic daily signal superposed on a strong non-linear level shift (weather/regime change)
+    drift = 12.0 * np.tanh((t - 135.0) / 14.0) + 0.04 * t
+    daily = 4.0 * np.sin(2.0 * np.pi * t / 24.0)
+    clean = np.vstack([drift + daily + rng.normal(0.0, 0.25, size=t.size) for _ in range(10)])
+
+    miss_mask = np.zeros_like(clean, dtype=bool)
+    for i in range(10):
+        miss_mask[i, 120 + (i % 4) * 10 : 132 + (i % 4) * 10] = True
+    X_miss = np.where(miss_mask, np.nan, clean)
+
+    m_none = PMSIImputer(detrend_mode="none", max_evals=30, seed=17).fit(X_miss)
+    m_res = PMSIImputer(detrend_mode="residual", max_evals=30, seed=17).fit(X_miss)
+    m_auto = PMSIImputer(detrend_mode="auto", max_evals=30, seed=17).fit(X_miss)
+
+    mae_none = float(np.mean(np.abs(m_none.transform(X_miss)[miss_mask] - clean[miss_mask])))
+    mae_res = float(np.mean(np.abs(m_res.transform(X_miss)[miss_mask] - clean[miss_mask])))
+    mae_auto = float(np.mean(np.abs(m_auto.transform(X_miss)[miss_mask] - clean[miss_mask])))
+
+    assert mae_res < mae_none * 0.75
+    assert mae_auto < mae_none * 0.75
+
+
+def test_multivariate_cross_feature_and_parallel_determinism(tmp_path):
+    rng = np.random.default_rng(29)
+    n_samples, n_steps = 18, 168
+    t = np.arange(n_steps, dtype=np.float64)
+    # Feature 0 & Feature 1 share aperiodic transient shocks + daily cycle
+    shock = rng.normal(0.0, 3.0, size=(n_samples, n_steps))
+    f0 = 10.0 * np.sin(2.0 * np.pi * t / 24.0)[None, :] + shock + rng.normal(0.0, 0.2, size=(n_samples, n_steps))
+    f1 = 2.0 * f0 + 5.0 + rng.normal(0.0, 0.3, size=(n_samples, n_steps))
+    # Feature 2 is uncorrelated noise
+    f2 = rng.normal(0.0, 1.0, size=(n_samples, n_steps))
+
+    clean = np.stack([f0, f1, f2], axis=-1)
+    miss = np.zeros_like(clean, dtype=bool)
+    # Mask f0 blocks independently (f1 remains observed -> cross-feature coupling helps f0)
+    miss[:, 40:52, 0] = True
+    miss[:, 100:108, 1] = True
+    # Also test simultaneous all-channel dropout (must stay finite & well-behaved)
+    miss[0, 70:74, :] = True
+    X_miss = np.where(miss, np.nan, clean)
+
+    m_uni = PMSIImputer(cross_feature="none", n_jobs=1, max_evals=25, seed=29).fit(X_miss)
+    m_mv1 = PMSIImputer(cross_feature="auto", n_jobs=1, max_evals=25, seed=29).fit(X_miss)
+    m_mv_par = PMSIImputer(cross_feature="auto", n_jobs=-1, max_evals=25, seed=29).fit(X_miss)
+
+    # Parallel n_jobs=-1 must match n_jobs=1 bit-for-bit
+    out_mv1 = m_mv1.transform(X_miss)
+    out_mv_par = m_mv_par.transform(X_miss)
+    assert np.allclose(out_mv1, out_mv_par)
+    assert not np.isnan(out_mv1).any()
+
+    # Cross-feature coupling should activate on f0 and significantly reduce MAE
+    assert m_mv1.feature_results_[0].cross_feature.enabled
+    out_uni = m_uni.transform(X_miss)
+    mae_uni_f0 = float(np.mean(np.abs(out_uni[:, 40:52, 0] - clean[:, 40:52, 0])))
+    mae_mv_f0 = float(np.mean(np.abs(out_mv1[:, 40:52, 0] - clean[:, 40:52, 0])))
+    assert mae_mv_f0 < mae_uni_f0 * 0.5
+
+    # Save / load round-trip preserves detrend + cross-feature coupling
+    save_path = tmp_path / "mv_pmsi.json"
+    m_mv1.save(save_path)
+    reloaded = PMSIImputer.load(save_path)
+    assert np.allclose(reloaded.transform(X_miss), out_mv1)

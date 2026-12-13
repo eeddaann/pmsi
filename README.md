@@ -6,16 +6,22 @@
 
 **`pmsi`** is a production-ready Python library implementing **Periodic Multi-Scale Imputation (PMSI)** from Ling, Shahmoon, Brandeau, & Yamin (*"Missing data imputation for wearable time series"*, *Scientific Reports*, 2026, DOI: [`10.1038/s41598-026-71659-z`](https://doi.org/10.1038/s41598-026-71659-z)), together with native **PyPOTS** (`BaseImputer`) integration.
 
+![PMSI Multi-Scale Periodic Kernel Imputation](assets/pmsi_hero.png)
+
 ---
 
 ## Overview
 
-Real-world physiological and sensor time series frequently contain multi-scale periodicities in **both** the observations (e.g., 24 h circadian and 168 h weekly cycles) and the missingness mechanism (e.g., 24 h sleep removal and 84 h / 3.5-day device charging). PMSI models both explicitly in four stages:
+Real-world physiological and sensor time series frequently contain multi-scale periodicities in **both** the observations (e.g., 24 h circadian and 168 h weekly cycles) and the missingness mechanism (e.g., 24 h sleep removal and 84 h / 3.5-day device charging). PMSI models both explicitly in four stages, enhanced with production-grade non-stationary and multivariate extensions:
 
 1. **Spectral Periodicity Discovery:** Identifies dominant periodicities on detrended observations and binary missingness masks via cohort-averaged DFT spectra (`discover_periodicities`).
-2. **Periodic Tensor Folding & Lattice Convolution:** Reshapes nested periodic series (`1 | P_1 | ... | P_q`) into multi-dimensional tensors for fast $O(\sum_d s_d)$ separable masked 1D Gaussian convolutions (`scipy.ndimage.convolve1d`), and automatically falls back to a vectorized strided lattice for non-nested or fractional periods (e.g., `24 h + 84 h`).
+2. **Periodic Tensor Folding & Lattice Convolution:** Reshapes nested periodic series (`1 | P_1 | ... | P_q`) into multi-dimensional tensors for fast $O(\sum_d s_d)$ separable masked 1D Gaussian convolutions (`scipy.ndimage.convolve1d`), and automatically falls back to a pruned vectorized strided lattice for non-nested or fractional periods (such as `24 h + 84 h`).
 3. **Missingness Mechanism Modeling:** Fits a Bernoulli-AIC model on held-out mask entries to estimate time-varying missingness probabilities and sample realistic synthetic masks (`MissingnessModel`).
 4. **Two-Layer AIC Optimization:** Calibrates per-dimension Gaussian kernel bandwidths $\boldsymbol{\sigma}$ and selects optimal periodicity dimensionality $q'^*$ via greedy forward minimization of penalized AIC across modular likelihoods (`gaussian`, `bernoulli`, `laplace`, `poisson`, `negative_binomial`).
+5. **Production Extensions:**
+   - **Period-Scale Residual Detrending (`detrend_mode="auto"`):** Separates slow multi-day drifts/regime shifts from periodic oscillations when AIC improves, keeping PMSI sharp on drifting real-world sensors.
+   - **AIC-Gated Cross-Feature Coupling (`cross_feature="auto"`):** Learns 2-fold cross-validated Ridge couplings from contemporaneous companion features' levels and temporal innovations when multiple correlated channels exist.
+   - **Parallel Feature Fitting (`n_jobs=-1`):** Uses multi-threaded feature fitting across multivariate channels.
 
 ---
 
@@ -40,7 +46,7 @@ pip install "pmsi[pypots]"   # PyPOTS BaseImputer adapter
 
 ### Standalone `PMSIImputer`
 
-Accepts 1D `(T,)`, 2D `(N, T)`, 3D `(N, T, F)` NumPy arrays, or `pandas.Series` / `pandas.DataFrame` (preserving index, columns, and floating dtype):
+Accepts 1D `(T,)`, 2D `(N, T)`, 3D `(N, T, F)` NumPy arrays, or `pandas.Series` / `pandas.DataFrame` (preserving index, columns, and floating dtypes):
 
 ```python
 import numpy as np
@@ -51,7 +57,12 @@ t = np.arange(336, dtype=float)
 X = np.vstack([70 + 10 * np.sin(2 * np.pi * t / 24) + 3 * np.cos(2 * np.pi * t / 168) for _ in range(10)])
 X[:, 100:112] = np.nan
 
-imputer = PMSIImputer(max_periods=3, likelihood="gaussian", gap_fallback="iterative")
+imputer = PMSIImputer(
+    max_periods=3,
+    detrend_mode="auto",
+    cross_feature="auto",
+    n_jobs=-1,
+)
 imputed = imputer.fit_transform(X)
 
 print(summarize_fit(imputer))
@@ -64,7 +75,7 @@ Use the built-in PyPOTS adapter directly (`from pmsi.integrations.pypots import 
 ```python
 from pmsi.integrations.pypots import PMSI
 
-model = PMSI(max_periods=3, saving_path="./checkpoints", device="cpu")
+model = PMSI(max_periods=3, detrend_mode="auto", cross_feature="auto", n_jobs=-1, saving_path="./checkpoints")
 model.fit({"X": train_X}, {"X": val_X, "X_ori": val_X_ori})
 imputed_X = model.impute({"X": test_X})  # supports dict, ndarray, torch.Tensor, and HDF5 paths
 ```
@@ -75,50 +86,51 @@ imputed_X = model.impute({"X": test_X})  # supports dict, ndarray, torch.Tensor,
 
 - **Zero `NaN`s guaranteed:** Combines iterative masked-convolution dilation, 1D linear interpolation, per-series observed mean, cohort/feature mean, and `0.0` fallback.
 - **Short & non-divisible sequences:** Gracefully handles short windows (e.g., `T = 6` in PyPOTS CI) via clamped odd kernels and 1D fallback, and right-pads non-divisible lengths cleanly with zero-weight `NaN`s.
-- **Degenerate inputs:** Handles 0% missing train/test sets, 100% missing samples or features, single series (`N = 1`), constant series, and non-nested/fractional periods.
+- **Degenerate inputs:** Handles 0% missing train/test sets, 100% missing samples or features, single series (`N = 1`), constant series, simultaneous all-feature dropouts, and non-nested/fractional periods.
 - **Numerical safety & immutability:** Float64 kernel normalization (`1e-300` mask floor prevents small-$\sigma$ underflow), local `np.random.Generator` isolation, no in-place input mutation, and pickle-free JSON checkpointing (`save()` / `load()`).
 
 ---
 
 ## PyPOTS & BenchPOTS Benchmarks
 
-Measured on CPU using `benchmarks/benchmark_pypots.py` (`python benchmarks/benchmark_pypots.py`) comparing `PMSI` (`max_evals=50`) against PyPOTS `Lerp`, `LOCF`, `Mean`, `Median`, and `SAITS` (`epochs=15`, `batch_size=16`, `d_model=64`):
+Measured on CPU using [`benchmarks/benchmark_pypots.py`](benchmarks/benchmark_pypots.py) comparing **`PMSI-prod`** (`detrend_mode="auto"`, `cross_feature="auto"`, `n_jobs=-1`, `max_evals=40`) and **`PMSI-base`** (`detrend_mode="none"`, `cross_feature="none"`) against PyPOTS **`SAITS`** (`epochs=25`, `batch_size=16`, `d_model=64`), **`BRITS`** (`epochs=12`, `batch_size=16`, `rnn_hidden_size=64`), **`Lerp`**, **`LOCF`**, **`Mean`**, and **`Median`** (`WearableHR` z-score standardized on train observations for fair neural comparison):
 
 | Benchmark | Model | MAE | RMSE | Fit (s) | Predict (s) |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| **ETTh1 (subseq=12, 10%)** | **PMSI** | **0.3657** | **0.6003** | 16.074 | 0.0057 |
-| `train=(61, 168, 7), test=(20, 168, 7)` | SAITS | 0.4603 | 0.6948 | 6.388 | 0.0357 |
-| | Lerp | 0.5432 | 0.8810 | 0.000 | 0.0023 |
-| | Median | 0.7208 | 1.0466 | 0.000 | 0.0009 |
-| | LOCF | 0.7456 | 1.2253 | 0.000 | 0.0005 |
-| | Mean | 0.7524 | 1.0197 | 0.000 | 0.0006 |
-| **ETTh1 (point, 10%)** | Lerp | **0.1947** | **0.3178** | 0.000 | 0.0017 |
-| `train=(61, 168, 7), test=(20, 168, 7)` | **PMSI** | 0.2007 | 0.3276 | 7.509 | 0.0012 |
-| | LOCF | 0.3003 | 0.4920 | 0.000 | 0.0007 |
-| | SAITS | 0.4399 | 0.6393 | 6.551 | 0.0372 |
-| | Median | 0.6984 | 1.0061 | 0.000 | 0.0010 |
-| | Mean | 0.7282 | 0.9805 | 0.000 | 0.0007 |
-| **ItalyAirQuality (subseq=12, 10%)** | Lerp | **0.3670** | **0.6707** | 0.000 | 0.0031 |
-| `train=(33, 168, 13), test=(11, 168, 13)` | **PMSI** | 0.3792 | 0.7396 | 19.371 | 0.0100 |
-| | LOCF | 0.4743 | 0.9079 | 0.000 | 0.0004 |
-| | SAITS | 0.5637 | 1.1296 | 3.927 | 0.0170 |
-| | Median | 0.5998 | 1.1986 | 0.000 | 0.0012 |
-| | Mean | 0.6362 | 1.1860 | 0.000 | 0.0006 |
-| **WearableHR (24 h + 84 h gaps)** | **PMSI** | **1.3657** | **1.7050** | 2.336 | 0.0007 |
-| `train=(50, 336, 1), test=(15, 336, 1)` | Lerp | 1.6034 | 2.0466 | 0.000 | 0.0004 |
-| | LOCF | 4.7531 | 5.7787 | 0.000 | 0.0002 |
-| | Median | 7.6203 | 9.1547 | 0.000 | 0.0002 |
-| | Mean | 7.6243 | 9.1587 | 0.000 | 0.0002 |
-| | SAITS | 61.6799 | 62.2465 | 15.284 | 0.1180 |
+| **ETTh1 (subseq=12, 10%)** | **PMSI-prod** | **0.2823** | **0.4399** | 11.957 | 0.0055 |
+| `train=(61, 168, 7), test=(20, 168, 7)` | SAITS | 0.3652 | 0.5665 | 10.354 | 0.0313 |
+| | PMSI-base | 0.3654 | 0.5961 | 9.311 | 0.0029 |
+| | Lerp | 0.5432 | 0.8810 | 0.000 | 0.0013 |
+| | Median / LOCF / Mean | 0.7208–0.7524 | 1.0197–1.2253 | 0.000 | 0.0003–0.0008 |
+| | BRITS | 0.8163 | 1.1419 | 33.284 | 0.5624 |
+| **ETTh1 (point, 10%)** | **PMSI-prod** | **0.1837** | **0.2990** | 7.465 | 0.0062 |
+| `train=(61, 168, 7), test=(20, 168, 7)` | Lerp | 0.1947 | 0.3178 | 0.000 | 0.0016 |
+| | PMSI-base | 0.2008 | 0.3296 | 4.413 | 0.0017 |
+| | LOCF | 0.3003 | 0.4920 | 0.000 | 0.0003 |
+| | SAITS | 0.3273 | 0.4804 | 8.597 | 0.0277 |
+| | BRITS | 0.6613 | 0.9384 | 31.314 | 0.5153 |
+| **ItalyAirQuality (subseq=12, 10%)** | **PMSI-prod** | **0.3627** | 0.7047 | 23.882 | 0.0078 |
+| `train=(33, 168, 13), test=(11, 168, 13)` | Lerp | 0.3670 | **0.6707** | 0.000 | 0.0014 |
+| | PMSI-base | 0.3803 | 0.7440 | 17.513 | 0.0055 |
+| | LOCF | 0.4743 | 0.9079 | 0.000 | 0.0003 |
+| | SAITS | 0.5129 | 1.0431 | 6.063 | 0.0190 |
+| | BRITS | 0.7074 | 1.1814 | 22.483 | 0.2885 |
+| **WearableHR (24 h + 84 h, z-norm)** | **PMSI-prod** | **0.1240** | **0.1536** | 1.821 | 0.0007 |
+| `train=(50, 336, 1), test=(15, 336, 1)` | PMSI-base | 0.1509 | 0.1884 | 0.980 | 0.0007 |
+| | Lerp | 0.1772 | 0.2261 | 0.000 | 0.0002 |
+| | SAITS | 0.3916 | 0.4805 | 22.403 | 0.0750 |
+| | BRITS | 0.4986 | 0.6288 | 58.387 | 0.6099 |
+| | LOCF | 0.5252 | 0.6385 | 0.000 | 0.0001 |
 
 ---
 
 ## Development
 
 ```bash
-ruff check src tests pypots_pr benchmarks
-ruff format --check src tests pypots_pr benchmarks
+ruff check src tests pypots_pr benchmarks scripts
+ruff format --check src tests pypots_pr benchmarks scripts
 pytest -v tests/
+python scripts/generate_hero_figure.py
 ```
 
 ---

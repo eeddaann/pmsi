@@ -105,9 +105,12 @@ class PMSI(BaseImputer):
         mask_strategy: str = "model",
         gap_fallback: str = "iterative",
         feature_mode: str = "independent",
+        detrend_mode: str = "auto",
+        cross_feature: str = "auto",
+        n_jobs: int = 1,
         sigma_bounds: tuple[float, float] = (0.1, 5.0),
-        max_evals: int = 60,
-        n_mask_replicates: int = 3,
+        max_evals: int = 40,
+        n_mask_replicates: int = 2,
         max_fit_samples: int = 256,
         min_prominence_ratio: float = 3.0,
         seed: int = 42,
@@ -123,6 +126,8 @@ class PMSI(BaseImputer):
         )
         assert gap_fallback in ("iterative", "mean"), "gap_fallback must be 'iterative' or 'mean'"
         assert feature_mode in ("independent", "shared"), "feature_mode must be 'independent' or 'shared'"
+        assert detrend_mode in ("auto", "none", "residual"), "detrend_mode must be 'auto', 'none', or 'residual'"
+        assert cross_feature in ("auto", "none", "ridge"), "cross_feature must be 'auto', 'none', or 'ridge'"
 
         super().__init__(
             device=device,
@@ -142,6 +147,9 @@ class PMSI(BaseImputer):
         self.mask_strategy = mask_strategy
         self.gap_fallback = gap_fallback
         self.feature_mode = feature_mode
+        self.detrend_mode = detrend_mode
+        self.cross_feature = cross_feature
+        self.n_jobs = n_jobs
         self.sigma_bounds = sigma_bounds
         self.max_evals = max_evals
         self.n_mask_replicates = n_mask_replicates
@@ -160,6 +168,9 @@ class PMSI(BaseImputer):
             mask_strategy=mask_strategy,
             gap_fallback=gap_fallback,
             feature_mode=feature_mode,
+            detrend_mode=detrend_mode,
+            cross_feature=cross_feature,
+            n_jobs=n_jobs,
             sigma_bounds=sigma_bounds,
             max_evals=max_evals,
             n_mask_replicates=n_mask_replicates,

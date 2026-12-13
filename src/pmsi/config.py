@@ -43,6 +43,8 @@ class ScaleEvaluation:
         Achieved AIC value under the selected likelihood.
     n_evals :
         Number of objective evaluations performed during bandwidth optimization.
+    detrend_period :
+        Optional period-scale residual baseline period used for this evaluation.
     """
 
     periods: tuple[float, ...]
@@ -50,6 +52,7 @@ class ScaleEvaluation:
     stddevs: tuple[float, ...]
     aic: float
     n_evals: int
+    detrend_period: float | None = None
 
 
 @dataclass
@@ -66,6 +69,21 @@ class MissingnessFitResult:
 
 
 @dataclass
+class CrossFeatureFitResult:
+    """Fitted AIC-gated multivariate Ridge coupling parameters for one target feature."""
+
+    enabled: bool = False
+    companion_indices: tuple[int, ...] = ()
+    companion_means: tuple[float, ...] = ()
+    companion_stds: tuple[float, ...] = ()
+    weights: tuple[float, ...] = ()
+    intercept: float = 0.0
+    alpha: float = 0.0
+    temporal_aic: float = 0.0
+    coupled_aic: float = 0.0
+
+
+@dataclass
 class FeatureFitResult:
     """Fitted observation imputation metadata for a single feature (or shared mode)."""
 
@@ -77,3 +95,5 @@ class FeatureFitResult:
     aic_table: list[ScaleEvaluation] = field(default_factory=list)
     missingness: MissingnessFitResult = field(default_factory=MissingnessFitResult)
     cohort_mean: float = 0.0
+    detrend_period: float | None = None
+    cross_feature: CrossFeatureFitResult = field(default_factory=CrossFeatureFitResult)

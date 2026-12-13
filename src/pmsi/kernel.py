@@ -149,6 +149,42 @@ def _linear_interp_nan_rows(arr: np.ndarray) -> np.ndarray:
     return out
 
 
+def estimate_local_baseline(
+    X_2d: np.ndarray,
+    period: float,
+    fallback_fill_value: float = 0.0,
+) -> np.ndarray:
+    """Estimate a smooth period-scale local level baseline ``L(t)`` for residual detrending.
+
+    Interpolates missing gaps first to avoid half-cycle phase bias, then applies a
+    symmetric 1D Gaussian low-pass kernel (``sigma = max(1.5, 0.5 * P)``), preserving
+    slow multi-day drifts while canceling the periodic oscillation ``S(t)``.
+    """
+    arr = np.asarray(X_2d, dtype=np.float64)
+    n_samples, n_steps = arr.shape
+    obs_mask = ~np.isnan(arr)
+
+    filled = _linear_interp_nan_rows(arr)
+    if np.isnan(filled).any():
+        safe_cohort = float(fallback_fill_value) if np.isfinite(fallback_fill_value) else 0.0
+        for i in range(n_samples):
+            nan_row = np.isnan(filled[i])
+            if np.any(nan_row):
+                fill_v = float(np.mean(arr[i, obs_mask[i]])) if np.any(obs_mask[i]) else safe_cohort
+                filled[i, nan_row] = fill_v
+
+    p_int = max(2, round(float(period)))
+    sigma_trend = max(1.5, 0.5 * float(p_int))
+    win = min(max(5, (2 * p_int) | 1), max(5, 2 * n_steps - 1))
+    if win % 2 == 0:
+        win = max(3, win - 1)
+
+    if n_steps > 1 and win > 1:
+        k1d = make_1d_gaussian_kernel(win, sigma_trend)
+        return convolve1d(filled, k1d, axis=1, mode="reflect")
+    return filled
+
+
 def masked_gaussian_convolve_batch(
     X_2d: np.ndarray,
     periods: Sequence[float],
@@ -160,6 +196,7 @@ def masked_gaussian_convolve_batch(
     gap_fallback: str = "iterative",
     max_fallback_iters: int = 5,
     fallback_fill_value: float = 0.0,
+    detrend_period: float | None = None,
 ) -> np.ndarray:
     """Impute missing entries in a batch ``(N, T)`` via multi-scale masked Gaussian convolution.
 
@@ -186,6 +223,9 @@ def masked_gaussian_convolve_batch(
         Maximum dilation passes for ``gap_fallback="iterative"``.
     fallback_fill_value :
         Cohort-level fallback value if an entire series is ``NaN``.
+    detrend_period :
+        Optional primary period for local period-scale baseline removal prior to
+        periodic convolution (improves accuracy on drifting non-stationary signals).
     """
     if boundary not in ("reflect", "nearest"):
         raise ValueError(f"Unsupported boundary '{boundary}'. Expected 'reflect' or 'nearest'.")
@@ -196,21 +236,29 @@ def masked_gaussian_convolve_batch(
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D array (n_samples, n_steps), got shape {arr.shape}.")
 
+    obs_mask = ~np.isnan(arr)
+    baseline: np.ndarray | None = None
+    work_arr = arr
+    eff_fallback = fallback_fill_value
+    if detrend_period is not None and len(periods) >= 1:
+        baseline = estimate_local_baseline(arr, detrend_period, fallback_fill_value=fallback_fill_value)
+        work_arr = np.where(obs_mask, arr - baseline, np.nan)
+        eff_fallback = 0.0
+
     n_dims = 1 + len(periods)
     if len(stddevs) != n_dims:
         raise ValueError(f"Expected {n_dims} stddevs for periods {tuple(periods)}, got {len(stddevs)}.")
     k_sizes = resolve_kernel_sizes(n_dims, kernel_size)
 
     use_exact = can_fold_exact(periods)
-    obs_mask = ~np.isnan(arr)
 
     def _single_pass(cur: np.ndarray, cur_stddevs: Sequence[float]) -> np.ndarray:
         if use_exact:
             return _convolve_folded_exact(cur, periods, cur_stddevs, k_sizes, boundary=boundary)
         return _convolve_lattice(cur, periods, cur_stddevs, k_sizes, boundary=boundary)
 
-    pred = _single_pass(arr, stddevs)
-    out = np.where(obs_mask, arr, pred) if preserve_observed else pred
+    pred = _single_pass(work_arr, stddevs)
+    out = np.where(obs_mask, work_arr, pred) if preserve_observed else pred
 
     # Fallback passes for wide contiguous gaps
     if gap_fallback == "iterative" and np.isnan(out).any():
@@ -219,22 +267,27 @@ def masked_gaussian_convolve_batch(
             if it >= 1:
                 cur_stddevs = np.minimum(cur_stddevs * 1.5, 20.0)
             pred_it = _single_pass(out, cur_stddevs)
-            out = np.where(obs_mask, arr, pred_it) if preserve_observed else pred_it
+            out = np.where(obs_mask, work_arr, pred_it) if preserve_observed else pred_it
             if not np.isnan(out).any():
                 break
 
         if np.isnan(out).any():
             interp_out = _linear_interp_nan_rows(out)
-            out = np.where(obs_mask, arr, interp_out) if preserve_observed else interp_out
+            out = np.where(obs_mask, work_arr, interp_out) if preserve_observed else interp_out
 
     # Guaranteed NaN-free final fallback: per-series observed mean -> fallback_fill_value -> 0.0
     if np.isnan(out).any():
-        safe_cohort = float(fallback_fill_value) if np.isfinite(fallback_fill_value) else 0.0
+        safe_cohort = float(eff_fallback) if np.isfinite(eff_fallback) else 0.0
         for i in range(out.shape[0]):
             nan_row = np.isnan(out[i])
             if np.any(nan_row):
-                fill_v = float(np.mean(arr[i, obs_mask[i]])) if np.any(obs_mask[i]) else safe_cohort
+                fill_v = float(np.mean(work_arr[i, obs_mask[i]])) if np.any(obs_mask[i]) else safe_cohort
                 out[i, nan_row] = fill_v
+
+    if baseline is not None:
+        out = baseline + out
+        if preserve_observed:
+            out = np.where(obs_mask, arr, out)
 
     return out
 

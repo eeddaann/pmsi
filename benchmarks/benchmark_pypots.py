@@ -1,4 +1,4 @@
-"""Benchmark PMSI against PyPOTS imputation baselines on BenchPOTS and wearable datasets."""
+"""Fair benchmarks comparing baseline & production PMSI against PyPOTS baselines."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 from benchpots.datasets import preprocess_ett, preprocess_italy_air_quality
-from pypots.imputation import LOCF, SAITS, Lerp, Mean, Median
+from pypots.imputation import BRITS, LOCF, SAITS, Lerp, Mean, Median
 from pypots.nn.functional import calc_mae, calc_rmse
 from pypots.utils.random import set_random_seed
 
@@ -16,7 +16,7 @@ from pmsi.integrations.pypots import PMSI
 
 
 def _make_wearable_benchmark(seed: int = 42) -> dict[str, Any]:
-    """Synthetic wearable heart-rate cohort with daily/weekly rhythms and 24h/84h charging gaps."""
+    """Standardized wearable HR cohort with daily/weekly rhythms and 24h/84h charging gaps."""
     rng = np.random.default_rng(seed)
     n_samples, n_steps = 80, 336  # 14 days hourly
     t = np.arange(n_steps, dtype=np.float64)
@@ -51,18 +51,25 @@ def _make_wearable_benchmark(seed: int = 42) -> dict[str, Any]:
                 miss[i, s : min(n_steps, s + 5), 0] = True
 
     X_miss = np.where(miss, np.nan, ori)
+
+    # Fit z-score scaler on train observed values (matching benchpots convention for neural baselines)
+    train_obs = X_miss[:50][~np.isnan(X_miss[:50])]
+    mu, sd = float(np.mean(train_obs)), float(np.std(train_obs))
+    ori_std = (ori - mu) / sd
+    X_miss_std = (X_miss - mu) / sd
+
     return {
         "n_steps": n_steps,
         "n_features": 1,
-        "train_X": X_miss[:50],
-        "val_X": X_miss[50:65],
-        "val_X_ori": ori[50:65],
-        "test_X": X_miss[65:],
-        "test_X_ori": ori[65:],
+        "train_X": X_miss_std[:50],
+        "val_X": X_miss_std[50:65],
+        "val_X_ori": ori_std[50:65],
+        "test_X": X_miss_std[65:],
+        "test_X_ori": ori_std[65:],
     }
 
 
-def _evaluate_dataset(name: str, data: dict[str, Any], saits_epochs: int = 15) -> list[dict[str, Any]]:
+def _evaluate_dataset(name: str, data: dict[str, Any], saits_epochs: int = 25) -> list[dict[str, Any]]:
     train_set = {"X": data["train_X"]}
     val_set = {"X": data["val_X"], "X_ori": data["val_X_ori"]}
     test_X = data["test_X"]
@@ -72,11 +79,33 @@ def _evaluate_dataset(name: str, data: dict[str, Any], saits_epochs: int = 15) -
     n_features = int(data["n_features"])
 
     models: list[tuple[str, Any, bool]] = [
-        ("PMSI", PMSI(max_evals=50, verbose=False, seed=42), True),
+        (
+            "PMSI-prod",
+            PMSI(detrend_mode="auto", cross_feature="auto", n_jobs=-1, max_evals=40, verbose=False, seed=42),
+            True,
+        ),
+        (
+            "PMSI-base",
+            PMSI(detrend_mode="none", cross_feature="none", n_jobs=-1, max_evals=40, verbose=False, seed=42),
+            True,
+        ),
         ("Lerp", Lerp(), False),
         ("LOCF", LOCF(), False),
         ("Mean", Mean(), False),
         ("Median", Median(), False),
+        (
+            "BRITS",
+            BRITS(
+                n_steps=n_steps,
+                n_features=n_features,
+                rnn_hidden_size=64,
+                epochs=12,
+                batch_size=16,
+                device="cpu",
+                verbose=False,
+            ),
+            True,
+        ),
         (
             "SAITS",
             SAITS(
@@ -100,38 +129,57 @@ def _evaluate_dataset(name: str, data: dict[str, Any], saits_epochs: int = 15) -
 
     rows: list[dict[str, Any]] = []
     for m_name, model, needs_fit in models:
-        t0 = time.perf_counter()
-        if needs_fit:
-            if m_name == "SAITS":
-                model.fit(train_set, val_set)
-            else:
-                model.fit(train_set)
-        fit_s = time.perf_counter() - t0
+        try:
+            t0 = time.perf_counter()
+            if needs_fit:
+                if m_name in ("SAITS", "BRITS"):
+                    model.fit(train_set, val_set)
+                else:
+                    model.fit(train_set)
+            fit_s = time.perf_counter() - t0
 
-        t1 = time.perf_counter()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            imp = model.impute({"X": test_X})
-        pred_s = time.perf_counter() - t1
+            t1 = time.perf_counter()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                imp = model.impute({"X": test_X})
+            pred_s = time.perf_counter() - t1
 
-        mae = float(calc_mae(imp, np.nan_to_num(test_ori), ind_mask))
-        rmse = float(calc_rmse(imp, np.nan_to_num(test_ori), ind_mask))
-        extra = ""
-        if m_name == "PMSI":
-            periods = model.model.imputer.selected_periods_
-            extra = f"periods={periods[:3]}"
+            if np.isnan(imp).any():
+                raise ValueError("Model returned NaN values")
 
-        rows.append(
-            {
-                "Dataset": name,
-                "Model": m_name,
-                "MAE": mae,
-                "RMSE": rmse,
-                "Fit_s": fit_s,
-                "Pred_s": pred_s,
-                "Notes": extra,
-            }
-        )
+            mae = float(calc_mae(imp, np.nan_to_num(test_ori), ind_mask))
+            rmse = float(calc_rmse(imp, np.nan_to_num(test_ori), ind_mask))
+            extra = ""
+            if m_name.startswith("PMSI"):
+                res_list = model.model.imputer.feature_results_
+                n_det = sum(1 for r in res_list if r.detrend_period is not None)
+                n_cf = sum(1 for r in res_list if r.cross_feature.enabled)
+                periods = [r.selected_periods for r in res_list[:3]]
+                extra = f"periods={periods} det={n_det}/{len(res_list)} cf={n_cf}/{len(res_list)}"
+
+            rows.append(
+                {
+                    "Dataset": name,
+                    "Model": m_name,
+                    "MAE": mae,
+                    "RMSE": rmse,
+                    "Fit_s": fit_s,
+                    "Pred_s": pred_s,
+                    "Notes": extra,
+                }
+            )
+        except Exception as exc:  # pragma: no cover - defensive benchmark guard
+            rows.append(
+                {
+                    "Dataset": name,
+                    "Model": m_name,
+                    "MAE": float("nan"),
+                    "RMSE": float("nan"),
+                    "Fit_s": 0.0,
+                    "Pred_s": 0.0,
+                    "Notes": f"SKIPPED ({type(exc).__name__}: {exc})",
+                }
+            )
     return rows
 
 
@@ -158,18 +206,16 @@ def main() -> None:
                 preprocess_italy_air_quality(rate=0.1, n_steps=168, pattern="subseq", seq_len=12),
             )
         )
-    datasets.append(("WearableHR (24h+84h gaps)", _make_wearable_benchmark(seed=42)))
+    datasets.append(("WearableHR (24h+84h, z-norm)", _make_wearable_benchmark(seed=42)))
 
-    all_rows: list[dict[str, Any]] = []
     for ds_name, ds_data in datasets:
         print(f"\n=== {ds_name} | train={ds_data['train_X'].shape}, test={ds_data['test_X'].shape} ===", flush=True)
-        rows = _evaluate_dataset(ds_name, ds_data, saits_epochs=15)
-        all_rows.extend(rows)
-        print(f"{'Model':<10} {'MAE':>8} {'RMSE':>8} {'Fit(s)':>8} {'Pred(s)':>8}  Notes", flush=True)
-        print("-" * 72, flush=True)
+        rows = _evaluate_dataset(ds_name, ds_data, saits_epochs=25)
+        print(f"{'Model':<11} {'MAE':>8} {'RMSE':>8} {'Fit(s)':>8} {'Pred(s)':>8}  Notes", flush=True)
+        print("-" * 82, flush=True)
         for r in rows:
             print(
-                f"{r['Model']:<10} {r['MAE']:8.4f} {r['RMSE']:8.4f} {r['Fit_s']:8.3f} {r['Pred_s']:8.4f}  {r['Notes']}",
+                f"{r['Model']:<11} {r['MAE']:8.4f} {r['RMSE']:8.4f} {r['Fit_s']:8.3f} {r['Pred_s']:8.4f}  {r['Notes']}",
                 flush=True,
             )
 
